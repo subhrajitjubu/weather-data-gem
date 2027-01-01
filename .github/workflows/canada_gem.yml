@@ -1,0 +1,119 @@
+name: Download and preprocess Canada GEM (GDPS)
+
+on:
+  schedule:
+    # GDPS runs only at 00/12 UTC; ~5 h lag so the step-0 files are published
+    # (the notebook also falls back to earlier runs until one is complete)
+    - cron: '0 5,17 * * *'
+  workflow_dispatch:  # Allows manual triggering
+
+permissions:
+  contents: write   # needed to push the generated data back to the repo
+
+concurrency:
+  # never let a scheduled run and a manual one fight over the same branch
+  group: canada-gem-run
+  cancel-in-progress: false
+
+jobs:
+  run-notebook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'  # Specify the Python version you need
+
+      - name: Cache Python packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+      - name: Create virtual environment
+        run: |
+          python -m venv venv
+          source venv/bin/activate
+          pip install --upgrade pip
+          pip install jupyter nbconvert
+          pip install -r requirements.txt  # Install your dependencies
+      - name: pull repo
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.name "subhrajitjubu"
+          git config --global user.email "66462700+subhrajitjubu@users.noreply.github.com"
+          git fetch origin main
+          git reset --hard FETCH_HEAD
+
+      - name: Run Jupyter Notebook
+        run: |
+          source venv/bin/activate
+          mkdir -p GEM
+          find GEM -type f \( -name '*.json' -o -name '*.mbin' \) -delete
+          ipython -c "%run src/canada_gem.ipynb"
+          rm -rf gem_work
+      - name: Commit and push changes
+        run: |
+          set -euo pipefail
+          git config --global user.name "subhrajitjubu"
+          git config --global user.email "66462700+subhrajitjubu@users.noreply.github.com"
+          # no pull here: generated files are untracked in the root and a
+          # merge would abort on them; commit first, retry push below instead
+          moved=0
+          for d in ./p*/; do
+            [ -d "$d" ] || continue
+            lev=$(basename "$d")
+            mkdir -p "GEM/$lev"
+            if compgen -G "$d*.mbin" >/dev/null; then
+              mv -f "$d"*.mbin "GEM/$lev/"
+              moved=1
+            fi
+            rm -f "$d"*.json
+            rmdir "$d" 2>/dev/null || true
+          done
+          for f in ./*.mbin; do
+            [ -e "$f" ] || continue
+            mv -f "$f" GEM/
+            moved=1
+          done
+          # legacy JSON is no longer committed; only .mbin + derived/ remain
+          rm -f ./*.json
+          find GEM -path 'GEM/derived' -prune -o -type f -name '*.json' -exec rm -f {} +
+          if [ "$moved" -eq 0 ]; then echo 'No .mbin produced; skipping commit.'; exit 0; fi
+          # derived synoptic products (computed from GEM/ after files are moved in)
+          source venv/bin/activate
+          python -u compute_derived.py GEM || exit 1
+          git add -A GEM/
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          # Single-commit history: the data folder is replaced each run, so a
+          # fresh root commit keeps .git small and fast to clone/serve.
+          MSG="Update Canada GEM .mbin + derived"
+          BASE=$(git rev-parse HEAD)
+          attempt=1
+          while :; do
+            TREE=$(git write-tree)
+            NEW=$(git commit-tree "$TREE" -m "$MSG")
+            git update-ref refs/heads/main "$NEW"
+            if git push origin main --force-with-lease=main:"$BASE"; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              echo "push failed after retries"
+              exit 1
+            fi
+            echo "push rejected - retrying on top of origin/main"
+            git fetch origin main
+            BASE=$(git rev-parse FETCH_HEAD)
+            git read-tree "$BASE"
+            git add -A GEM/
+            attempt=$((attempt + 1))
+          done
